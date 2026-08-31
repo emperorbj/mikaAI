@@ -6,6 +6,7 @@ A production-style research API built with **FastAPI** and **LangGraph**. Send i
 
 `POST /research` runs a query through an agentic pipeline:
 
+0. **Guardrail** — the query is checked for prompt injection, jailbreak attempts, violent content, and profanity (rejected with `400` if any are found), and any PII (emails, credit cards, IPs, MAC addresses, URLs) is redacted before it goes any further.
 1. **Plan** — an LLM decides which tools are actually needed for this query (a math question needs none; a "compare X vs Y" question needs a live web search).
 2. **Gather** — conditionally calls **Tavily** (web search) and **Firecrawl** (full-page scraping) via their remote MCP servers.
 3. **Reason** — an LLM synthesizes an answer from the gathered context, grounded in retrieved sources, with a self-reported confidence score.
@@ -17,7 +18,9 @@ Everything is orchestrated as a **LangGraph** state machine, so tools only run w
 
 ```mermaid
 flowchart TD
-    Start([POST /research]) --> Planner["Planner Node<br/>LLM decides which tools to use"]
+    Start([POST /research]) --> Guardrail{"Guardrail Check<br/>injection / jailbreak / violence / profanity"}
+    Guardrail -->|blocked| Reject([400 response])
+    Guardrail -->|passed, PII redacted| Planner["Planner Node<br/>LLM decides which tools to use"]
     Planner -->|use_tavily| Tavily["Tavily Node<br/>web search via MCP"]
     Planner -->|skip| Reasoner
     Tavily -->|use_firecrawl and results found| Firecrawl["Firecrawl Node<br/>scrape top URLs via MCP"]
@@ -39,6 +42,7 @@ flowchart TD
 | Web search              | Tavily — remote MCP server                     |
 | Web scraping            | Firecrawl — remote MCP server                  |
 | Config / secrets         | `pydantic-settings`                            |
+| Input guardrails          | Regex (injection/jailbreak/violence) + `alt-profanity-check` + LangChain's PII detection |
 | Package manager           | `uv`                                            |
 
 ## Project Structure
@@ -54,6 +58,8 @@ app/
 │   ├── state.py           # ResearchState (LangGraph working memory)
 │   ├── nodes.py           # planner / tavily / firecrawl / reasoner node functions
 │   └── workflow.py        # compiles the StateGraph
+├── guardrails/
+│   └── query.py           # injection/jailbreak/violence/profanity checks + PII redaction
 ├── llm/
 │   ├── prompts.py         # reasoner system prompt + context formatting
 │   └── reasoner.py        # LLM answer synthesis with structured output
@@ -65,6 +71,8 @@ app/
 ├── schemas/
 │   └── research.py         # public API request/response models
 └── main.py                 # FastAPI app entrypoint
+
+Dockerfile                  # container build (multi-layer, cached deps, uv-based)
 ```
 
 ## Getting Started
@@ -89,6 +97,15 @@ uv run fastapi dev app/main.py --port 8000
 ```
 
 Visit `http://127.0.0.1:8000/docs` for interactive API docs.
+
+### Run with Docker (optional, local)
+
+```bash
+docker build -t mikaai-test .
+docker run --rm --env-file .env -e PORT=8000 -p 8000:8000 mikaai-test
+```
+
+`--env-file .env` injects your keys as real runtime environment variables — `.env` itself is excluded from the image via `.dockerignore` and never baked into a layer.
 
 ## API Reference
 
@@ -134,6 +151,13 @@ Visit `http://127.0.0.1:8000/docs` for interactive API docs.
 
 Queries that don't need external research (e.g. "What is 2 + 2?") skip the tool calls entirely — `tools_used` comes back empty and the response returns almost instantly.
 
+Queries containing PII (emails, credit cards, IPs, MAC addresses, URLs) have that PII redacted before processing — the redacted version is what's echoed back in `query` and used throughout the pipeline. Queries containing prompt injection, jailbreak attempts, violent content, or profanity are rejected:
+
+```json
+// 400 Bad Request
+{ "detail": "Query contains a disallowed instruction-like pattern." }
+```
+
 ```bash
 curl -X POST http://127.0.0.1:8000/research \
   -H "Content-Type: application/json" \
@@ -154,12 +178,11 @@ All configuration is environment-based (see `.env.example`):
 
 ## Deployment
 
-Deployed as a standard Python web service (e.g. [Render](https://render.com)):
+Deployed as a Docker container (e.g. [Render](https://render.com)):
 
-- **Build:** `pip install uv && uv sync --frozen`
-- **Start:** `uv run fastapi run app/main.py --port $PORT`
+- Render auto-detects the root `Dockerfile` when you create a new **Web Service** from this repo (Runtime: **Docker**) — no separate build/start commands needed, it builds and runs the image as-is.
 - **Health check path:** `/health`
-- Set `OPENAI_API_KEY`, `TAVILY_API_KEY`, `FIRECRAWL_API_KEY` as environment variables in the hosting dashboard — never commit `.env`.
+- Set `OPENAI_API_KEY`, `TAVILY_API_KEY`, `FIRECRAWL_API_KEY` as environment variables in the hosting dashboard — never commit `.env`. Render injects `$PORT` automatically at runtime; the `CMD` in the `Dockerfile` already reads it.
 
 ## Roadmap
 

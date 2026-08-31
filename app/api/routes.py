@@ -3,6 +3,7 @@ import time
 from fastapi import APIRouter
 
 from app.graph.workflow import get_graph
+from app.guardrails.query import check_query, redact_pii
 from app.schemas.research import ResearchRequest, ResearchResponse, Source
 
 router = APIRouter()
@@ -24,11 +25,14 @@ def list_tools() -> list[str]:
 async def research(request: ResearchRequest) -> ResearchResponse:
     start = time.perf_counter()
 
+    check_query(request.query)
+    query = redact_pii(request.query)
+
     graph = get_graph()
-    result = await graph.ainvoke({"query": request.query, "max_sources": request.max_sources})
+    result = await graph.ainvoke({"query": query, "max_sources": request.max_sources})
 
     return ResearchResponse(
-        query=request.query,
+        query=query,
         answer=result["answer"],
         sources=_dedupe_sources(result["sources"]),
         tools_used=sorted(set(result["tools_used"])),
